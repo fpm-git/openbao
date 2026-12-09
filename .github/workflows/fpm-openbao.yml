@@ -1,0 +1,148 @@
+name: Floatplane OpenBao image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "plugins/**"
+      - "fpm/**"
+      - ".github/workflows/fpm-openbao.yml"
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      openbao_version:
+        description: OpenBao version without the v prefix; blank uses the latest stable release
+        required: false
+        type: string
+
+concurrency:
+  group: fpm-openbao-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-upstream:
+    name: Sync upstream
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/openbao/openbao.git
+          git fetch upstream main
+          git merge --no-edit upstream/main
+          git push origin main
+
+  build:
+    name: Build and publish
+    needs:
+      - sync-upstream
+    if: always() && (needs.sync-upstream.result == 'success' || needs.sync-upstream.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Verify plugins
+        run: bash fpm/verify-plugins.sh
+
+      - name: Select OpenBao version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.openbao_version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "$REQUESTED_VERSION" ]; then
+            version="${REQUESTED_VERSION#v}"
+          else
+            version="$(gh api repos/openbao/openbao/releases/latest --jq .tag_name)"
+            version="${version#v}"
+          fi
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: metadata
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/openbao
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=${{ steps.version.outputs.version }}-${{ github.sha }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: fpm/Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            OPENBAO_VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Smoke test amd64 image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/openbao:${{ steps.version.outputs.version }}@${{ steps.build.outputs.digest }}"
+          docker run --rm "$image" version
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign and verify image
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/openbao"
+          cosign sign --yes "${image}@${IMAGE_DIGEST}"
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/fpm-openbao.yml@.*" \
+            "${image}@${IMAGE_DIGEST}"
