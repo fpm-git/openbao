@@ -37,6 +37,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.OPENBAO_SYNC_TOKEN }}
 
       - name: Merge upstream main
         run: |
